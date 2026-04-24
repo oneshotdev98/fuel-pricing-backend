@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Fuel Route: {{ start }} to {{ end }}</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { font-family: 'Segoe UI', Arial, sans-serif; }
+        #map { height: 70vh; width: 100%; }
+        .panel { padding: 20px; background: #1a1a2e; color: #eee; }
+        .panel h2 { color: #00d4ff; margin-bottom: 10px; }
+        .stats { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+        .stat { background: #16213e; padding: 12px 20px; border-radius: 8px; text-align: center; }
+        .stat .val { font-size: 1.4em; font-weight: bold; color: #00d4ff; }
+        .stat .lbl { font-size: 0.8em; color: #aaa; margin-top: 2px; }
+        .stops { display: flex; gap: 10px; flex-wrap: wrap; }
+        .stop { background: #16213e; padding: 10px 14px; border-radius: 8px; font-size: 0.9em; }
+        .stop b { color: #ffc107; }
+    </style>
+</head>
+<body>
+    <div class="panel">
+        <h2>&#128663; {{ start }} &rarr; {{ end }}</h2>
+        <div class="stats">
+            <div class="stat"><div class="val">{{ cost.total_distance_miles }} mi</div><div class="lbl">Distance</div></div>
+            <div class="stat"><div class="val">{{ duration_hours }} hrs</div><div class="lbl">Duration</div></div>
+            <div class="stat"><div class="val">{{ cost.fuel_stops }}</div><div class="lbl">Fuel Stops</div></div>
+            <div class="stat"><div class="val">{{ cost.total_gallons }} gal</div><div class="lbl">Gallons</div></div>
+            <div class="stat"><div class="val" style="color:#4caf50">${{ cost.total_fuel_cost }}</div><div class="lbl">Total Fuel Cost</div></div>
+        </div>
+        <div class="stops" id="stops"></div>
+    </div>
+    <div id="map"></div>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        var map = L.map('map').setView([39.8,-98.6], 5);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap contributors'
+        }).addTo(map);
+
+        var coords = {{ route_coords_js|safe }};
+        var line = L.polyline(coords, {color:'#2196F3',weight:4,opacity:0.85}).addTo(map);
+        map.fitBounds(line.getBounds().pad(0.08));
+
+        L.marker([{{ start_lat }},{{ start_lon }}], {
+            icon: L.divIcon({html:'<div style="font-size:26px">&#x1F7E2;</div>',className:'',iconSize:[28,28]})
+        }).addTo(map).bindPopup('<b>Start:</b> {{ start|escapejs }}');
+        L.marker([{{ end_lat }},{{ end_lon }}], {
+            icon: L.divIcon({html:'<div style="font-size:26px">&#x1F534;</div>',className:'',iconSize:[28,28]})
+        }).addTo(map).bindPopup('<b>End:</b> {{ end|escapejs }}');
+
+        var stops = {{ fuel_stops_js|safe }};
+        var html = '';
+        stops.forEach(function(st, i) {
+            L.marker([st.latitude, st.longitude], {
+                icon: L.divIcon({html:'<div style="font-size:22px">&#9981;</div>',className:'',iconSize:[24,24]})
+            }).addTo(map).bindPopup(
+                '<b>Stop '+(i+1)+': '+st.name+'</b><br>'+
+                st.address+', '+st.city+', '+st.state+'<br>'+
+                '<b>$'+st.retail_price_per_gallon+'/gal</b> &bull; Mile '+st.mile_marker
+            );
+            html += '<div class="stop">&#9981; <b>#'+(i+1)+'</b> '+st.name+' ('+st.city+', '+st.state+') &mdash; <b>$'+st.retail_price_per_gallon+'/gal</b> mi '+st.mile_marker+'</div>';
+        });
+        document.getElementById('stops').innerHTML = html;
+    </script>
+</body>
+</html>

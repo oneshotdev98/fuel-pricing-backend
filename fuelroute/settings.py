@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -20,12 +21,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-p8cj14kielc3wue-_ut+bar)dkb32bc5)ec^+a!@jwb8a3i%d@'
+SECRET_KEY = os.environ.get(
+    'DJANGO_SECRET_KEY',
+    'django-insecure-p8cj14kielc3wue-_ut+bar)dkb32bc5)ec^+a!@jwb8a3i%d@',
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', 'True').lower() in ('true', '1', 'yes')
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', '*').split(',')
 
 
 # Application definition
@@ -47,6 +51,12 @@ REST_FRAMEWORK = {
         'rest_framework.renderers.JSONRenderer',
     ],
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '30/minute',
+    },
 }
 
 SPECTACULAR_SETTINGS = {
@@ -62,15 +72,56 @@ SPECTACULAR_SETTINGS = {
 }
 
 # Path to the fuel prices CSV
-import os
 FUEL_CSV_PATH = os.path.join(BASE_DIR, 'fuel-prices-for-be-assessment.csv')
 
 # OSRM public demo server (free, no API key)
-OSRM_BASE_URL = 'http://router.project-osrm.org'
+OSRM_BASE_URL = os.environ.get('OSRM_BASE_URL', 'http://router.project-osrm.org')
 
 # Vehicle constraints
-VEHICLE_MAX_RANGE_MILES = 500
-VEHICLE_MPG = 10
+VEHICLE_MAX_RANGE_MILES = int(os.environ.get('VEHICLE_MAX_RANGE_MILES', 500))
+VEHICLE_MPG = int(os.environ.get('VEHICLE_MPG', 10))
+
+# ---------------------------------------------------------------------------
+# Caching — LocMemCache for dev, swap to Redis/Memcached in production
+# ---------------------------------------------------------------------------
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'fuelroute-cache',
+        'TIMEOUT': 3600,  # 1 hour default
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '{levelname} {asctime} {module} {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+    },
+    'loggers': {
+        'api': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': 'WARNING',
+    },
+}
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',

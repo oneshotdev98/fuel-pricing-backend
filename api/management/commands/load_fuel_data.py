@@ -2,8 +2,11 @@
 Management command to import fuel station data from CSV and geocode locations.
 """
 import csv
+from decimal import Decimal
+
 from django.core.management.base import BaseCommand
 from django.conf import settings
+
 from api.models import FuelStation
 from api.geocoder import batch_geocode, _load_cache, _save_cache, STATE_CENTERS
 import api.geocoder as geocoder_module
@@ -36,7 +39,7 @@ class Command(BaseCommand):
         best = {}
         for row in rows:
             opis_id = int(row['OPIS Truckstop ID'])
-            price = float(row['Retail Price'])
+            price = Decimal(row['Retail Price'])
             if opis_id not in best or price < best[opis_id]['price']:
                 best[opis_id] = {
                     'opis_id': opis_id,
@@ -45,7 +48,7 @@ class Command(BaseCommand):
                     'city': row['City'].strip(),
                     'state': row['State'].strip(),
                     'rack_id': int(row['Rack ID']),
-                    'price': price,
+                    'price': Decimal(row['Retail Price']),
                 }
 
         stations = list(best.values())

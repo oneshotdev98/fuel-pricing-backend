@@ -10,11 +10,43 @@ Strategy:
 5. Optionally call OSRM once more with waypoints to get the final route
    through the selected fuel stops.
 """
-import json
+import hashlib
+import logging
 import math
+import urllib.parse
+
 import requests
 from django.conf import settings
+from django.core.cache import cache
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from api.models import FuelStation
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# HTTP session with retry/backoff for external API calls
+# ---------------------------------------------------------------------------
+_http_session = None
+
+
+def _get_http_session():
+    """Return a shared requests Session with retry/backoff configured."""
+    global _http_session
+    if _http_session is None:
+        _http_session = requests.Session()
+        retry_strategy = Retry(
+            total=3,
+            backoff_factor=1,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        _http_session.mount("http://", adapter)
+        _http_session.mount("https://", adapter)
+        _http_session.headers.update({"User-Agent": "FuelRouteApp/1.0"})
+    return _http_session
 
 
 # ---------------------------------------------------------------------------
@@ -47,12 +79,15 @@ def decode_polyline(encoded):
 # Haversine distance
 # ---------------------------------------------------------------------------
 def haversine(lat1, lon1, lat2, lon2):
-    """Return distance in miles between two points."""
+    """Return distance in miles between two geographic points."""
     R = 3958.8  # Earth radius in miles
     rlat1, rlat2 = math.radians(lat1), math.radians(lat2)
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2) ** 2 + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlon / 2) ** 2
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlon / 2) ** 2
+    )
     return R * 2 * math.asin(math.sqrt(a))
 
 
@@ -63,36 +98,40 @@ def osrm_route(coords_list, overview='full', steps=False):
     """
     Call OSRM route API.
     coords_list: list of (lon, lat) tuples (OSRM uses lon,lat order!)
-    Returns the parsed JSON response.
     """
     coords_str = ';'.join(f"{lon},{lat}" for lon, lat in coords_list)
+    steps_str = 'true' if steps else 'false'
     url = (
         f"{settings.OSRM_BASE_URL}/route/v1/driving/{coords_str}"
-        f"?overview={overview}&geometries=polyline&steps={'true' if steps else 'false'}"
+        f"?overview={overview}&geometries=polyline&steps={steps_str}"
     )
-    resp = requests.get(url, headers={'User-Agent': 'FuelRouteApp/1.0'}, timeout=30)
+    session = _get_http_session()
+    resp = session.get(url, timeout=30)
+    resp.raise_for_status()
     return resp.json()
 
 
 def osrm_geocode_address(address):
-    """
-    Use Nominatim to geocode a US address into (lat, lon).
-    Falls back to subprocess curl if requests fails due to SSL.
-    """
-    import subprocess, urllib.parse
+    """Use Nominatim to geocode a US address into (lat, lon)."""
+    cache_key = f"geocode:{hashlib.md5(address.lower().encode()).hexdigest()}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return tuple(cached)
+
     url = 'https://nominatim.openstreetmap.org/search?' + urllib.parse.urlencode({
-        'q': address, 'format': 'json', 'limit': 1, 'countrycodes': 'us'
+        'q': address, 'format': 'json', 'limit': 1, 'countrycodes': 'us',
     })
+    session = _get_http_session()
     try:
-        result = subprocess.run(
-            ['curl', '-s', '--max-time', '10', '-H', 'User-Agent: FuelRouteApp/1.0', url],
-            capture_output=True, text=True, timeout=15
-        )
-        data = json.loads(result.stdout)
+        resp = session.get(url, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
         if data:
-            return float(data[0]['lat']), float(data[0]['lon'])
-    except Exception:
-        pass
+            result = (float(data[0]['lat']), float(data[0]['lon']))
+            cache.set(cache_key, list(result), timeout=86400 * 7)
+            return result
+    except requests.RequestException:
+        logger.warning("Nominatim geocoding failed for: %s", address)
     return None
 
 
@@ -100,11 +139,9 @@ def osrm_geocode_address(address):
 # Sample points along polyline at regular mile intervals
 # ---------------------------------------------------------------------------
 def sample_route_points(polyline_points, interval_miles=50):
-    """
-    Walk along the polyline and yield (lat, lon, cumulative_miles) at regular intervals.
-    """
+    """Walk along the polyline and return (samples, total_distance)."""
     if not polyline_points:
-        return []
+        return [], 0.0
 
     samples = [(polyline_points[0][0], polyline_points[0][1], 0.0)]
     cum_dist = 0.0
@@ -120,7 +157,6 @@ def sample_route_points(polyline_points, interval_miles=50):
             samples.append((lat2, lon2, next_sample))
             next_sample += interval_miles
 
-    # Always include final point
     last = polyline_points[-1]
     samples.append((last[0], last[1], cum_dist))
     return samples, cum_dist
@@ -130,21 +166,14 @@ def sample_route_points(polyline_points, interval_miles=50):
 # Find fuel stations near the route corridor
 # ---------------------------------------------------------------------------
 def find_stations_near_route(route_samples, corridor_miles=25):
-    """
-    Find fuel stations near sampled route points.
-    Uses segmented bounding-box queries for efficiency.
-    route_samples: list of (lat, lon, cumulative_miles)
-    """
+    """Find fuel stations near sampled route points using bounding-box queries."""
     deg_per_mile_lat = 1.0 / 69.0
     deg_per_mile_lon = 1.0 / 54.6
     lat_buf = corridor_miles * deg_per_mile_lat
     lon_buf = corridor_miles * deg_per_mile_lon
 
-    # Query stations in segments along the route (every ~100 miles)
     seen_ids = set()
     nearby = []
-
-    # Sample every 2nd point for DB queries
     query_points = route_samples[::2]
 
     for lat, lon, mile in query_points:
@@ -154,7 +183,7 @@ def find_stations_near_route(route_samples, corridor_miles=25):
             latitude__lte=lat + lat_buf,
             longitude__gte=lon - lon_buf,
             longitude__lte=lon + lon_buf,
-        ).order_by('retail_price')[:20]  # Limit per segment
+        ).order_by('retail_price')[:20]
 
         for station in stations:
             if station.id in seen_ids:
@@ -172,44 +201,33 @@ def find_stations_near_route(route_samples, corridor_miles=25):
 # ---------------------------------------------------------------------------
 def optimize_fuel_stops(route_samples, total_distance, nearby_stations,
                         max_range=None, mpg=None):
-    """
-    Given sampled route points with cumulative distances and nearby stations,
-    select optimal (cheapest) fuel stops such that the vehicle never runs
-    out of fuel (max_range between stops).
-
-    nearby_stations: list of (station, dist_from_route, approx_mile_marker)
-    Returns list of selected stations with mile markers and a cost summary.
-    """
+    """Select optimal (cheapest) fuel stops so the vehicle never runs out of fuel."""
     if max_range is None:
         max_range = settings.VEHICLE_MAX_RANGE_MILES
     if mpg is None:
         mpg = settings.VEHICLE_MPG
 
+    total_gallons = total_distance / mpg
+
     if total_distance <= max_range:
-        gallons = total_distance / mpg
         return [], {
             'total_distance_miles': round(total_distance, 1),
-            'total_gallons': round(gallons, 2),
+            'total_gallons': round(total_gallons, 2),
             'total_fuel_cost': 0,
             'fuel_stops': 0,
         }
 
-    # Build station list with mile markers (already provided from find_stations_near_route)
     station_mile_markers = [
         (station, mile, dist)
         for station, dist, mile in nearby_stations
     ]
     station_mile_markers.sort(key=lambda x: x[1])
 
-    # Greedy algorithm: at each refueling window, pick the cheapest station
     selected_stops = []
-    current_mile = 0  # start position
-    fuel_remaining_miles = max_range  # start with full tank
+    current_mile = 0.0
+    fuel_remaining_miles = float(max_range)
 
     while current_mile + fuel_remaining_miles < total_distance:
-        # We need to stop before running out of fuel
-        # Look for stations between current_mile and current_mile + fuel_remaining_miles
-        # But leave some buffer - stop in the window [current_mile + max_range*0.4, current_mile + fuel_remaining_miles]
         window_start = current_mile + max_range * 0.3
         window_end = current_mile + fuel_remaining_miles
 
@@ -219,19 +237,19 @@ def optimize_fuel_stops(route_samples, total_distance, nearby_stations,
         ]
 
         if not candidates:
-            # Widen window - take anything we can reach
             candidates = [
                 (s, mile, dist) for s, mile, dist in station_mile_markers
                 if current_mile < mile <= window_end
             ]
 
         if not candidates:
-            # No stations reachable - this shouldn't happen on major US routes
-            # but handle gracefully
+            logger.warning(
+                "No fuel stations reachable at mile %.1f (range %.1f).",
+                current_mile, fuel_remaining_miles,
+            )
             break
 
-        # Pick the cheapest station in the window
-        best = min(candidates, key=lambda x: x[0].retail_price)
+        best = min(candidates, key=lambda x: float(x[0].retail_price))
         station, stop_mile, dist_from_route = best
 
         selected_stops.append({
@@ -240,35 +258,25 @@ def optimize_fuel_stops(route_samples, total_distance, nearby_stations,
             'distance_from_route_miles': round(dist_from_route, 1),
         })
 
-        # Update position and fuel
-        fuel_remaining_miles = max_range  # full tank after refueling
+        fuel_remaining_miles = float(max_range)
         current_mile = stop_mile
 
-    # Calculate total cost
-    total_gallons = total_distance / mpg
-    # Approximate: split gallons evenly across stops, price at each stop
+    # Calculate segment-based fuel cost
+    total_cost = 0.0
     if selected_stops:
-        gallons_per_stop = total_gallons / len(selected_stops)
-        total_cost = sum(
-            gallons_per_stop * s['station'].retail_price
-            for s in selected_stops
+        milestones = (
+            [0.0]
+            + [s['mile_marker'] for s in selected_stops]
+            + [total_distance]
         )
-        # More accurate: gallons based on distance to next stop
-        # Recalculate with actual segments
-        total_cost = 0
-        stops_with_start = [0] + [s['mile_marker'] for s in selected_stops] + [total_distance]
-        for i in range(len(stops_with_start) - 1):
-            seg_dist = stops_with_start[i + 1] - stops_with_start[i]
+        for i in range(len(milestones) - 1):
+            seg_dist = milestones[i + 1] - milestones[i]
             seg_gallons = seg_dist / mpg
-            # Cost charged at the station where you fill up (the start of segment, except first)
             if i > 0:
-                price = selected_stops[i - 1]['station'].retail_price
+                price = float(selected_stops[i - 1]['station'].retail_price)
             else:
-                # First segment: assume you start with just enough fuel or price at first stop
-                price = selected_stops[0]['station'].retail_price if selected_stops else 0
+                price = float(selected_stops[0]['station'].retail_price)
             total_cost += seg_gallons * price
-    else:
-        total_cost = 0
 
     summary = {
         'total_distance_miles': round(total_distance, 1),
@@ -286,36 +294,45 @@ def optimize_fuel_stops(route_samples, total_distance, nearby_stations,
 def compute_route(start_lat, start_lon, end_lat, end_lon):
     """
     Main entry point: compute route with optimal fuel stops.
-    Makes 1-2 OSRM API calls total.
+    Makes 1-2 OSRM API calls total. Results cached for 1 hour.
     """
-    # 1. Get initial route from OSRM (call #1)
+    cache_key = (
+        f"route:{start_lat:.5f},{start_lon:.5f}"
+        f":{end_lat:.5f},{end_lon:.5f}"
+    )
+    cached_result = cache.get(cache_key)
+    if cached_result is not None:
+        logger.info("Returning cached route for %s", cache_key)
+        return cached_result
+
+    logger.info(
+        "Computing route: (%.4f, %.4f) -> (%.4f, %.4f)",
+        start_lat, start_lon, end_lat, end_lon,
+    )
     osrm_data = osrm_route([(start_lon, start_lat), (end_lon, end_lat)])
 
     if osrm_data.get('code') != 'Ok':
-        raise ValueError(f"OSRM routing failed: {osrm_data.get('message', 'Unknown error')}")
+        msg = osrm_data.get('message', 'Unknown error')
+        raise ValueError(f"OSRM routing failed: {msg}")
 
     route = osrm_data['routes'][0]
     geometry = route['geometry']
-    total_distance_meters = route['distance']
+    total_distance_miles = route['distance'] * 0.000621371
     total_duration_seconds = route['duration']
-    total_distance_miles = total_distance_meters * 0.000621371
 
-    # 2. Decode polyline and sample points
     polyline_points = decode_polyline(geometry)
-    route_samples, computed_distance = sample_route_points(polyline_points, interval_miles=30)
-
-    # Use OSRM's distance (more accurate than polyline sampling)
-    total_distance = total_distance_miles
-
-    # 3. Find nearby fuel stations
-    nearby_stations = find_stations_near_route(route_samples, corridor_miles=25)
-
-    # 4. Optimize fuel stops
-    selected_stops, cost_summary = optimize_fuel_stops(
-        route_samples, total_distance, nearby_stations
+    route_samples, _computed_distance = sample_route_points(
+        polyline_points, interval_miles=30,
     )
 
-    # 5. If we have fuel stops, get a refined route through them (call #2)
+    total_distance = total_distance_miles
+    nearby_stations = find_stations_near_route(route_samples, corridor_miles=25)
+    logger.info("Found %d candidate fuel stations along route", len(nearby_stations))
+
+    selected_stops, cost_summary = optimize_fuel_stops(
+        route_samples, total_distance, nearby_stations,
+    )
+
     waypoints_coords = [(start_lon, start_lat)]
     for stop in selected_stops:
         s = stop['station']
@@ -323,12 +340,14 @@ def compute_route(start_lat, start_lon, end_lat, end_lon):
     waypoints_coords.append((end_lon, end_lat))
 
     final_route_data = None
-    if len(selected_stops) > 0:
-        final_osrm = osrm_route(waypoints_coords)
-        if final_osrm.get('code') == 'Ok':
-            final_route_data = final_osrm['routes'][0]
+    if selected_stops:
+        try:
+            final_osrm = osrm_route(waypoints_coords)
+            if final_osrm.get('code') == 'Ok':
+                final_route_data = final_osrm['routes'][0]
+        except requests.RequestException:
+            logger.warning("Failed to get refined route through fuel stops")
 
-    # Build response
     fuel_stops_data = []
     for stop in selected_stops:
         s = stop['station']
@@ -339,12 +358,11 @@ def compute_route(start_lat, start_lon, end_lat, end_lon):
             'state': s.state,
             'latitude': s.latitude,
             'longitude': s.longitude,
-            'retail_price_per_gallon': round(s.retail_price, 3),
+            'retail_price_per_gallon': round(float(s.retail_price), 3),
             'mile_marker': stop['mile_marker'],
             'distance_from_route_miles': stop['distance_from_route_miles'],
         })
 
-    # Use final route geometry if available, otherwise initial
     if final_route_data:
         route_geometry = decode_polyline(final_route_data['geometry'])
         route_distance = final_route_data['distance'] * 0.000621371
@@ -354,7 +372,7 @@ def compute_route(start_lat, start_lon, end_lat, end_lon):
         route_distance = total_distance
         route_duration = total_duration_seconds
 
-    return {
+    result = {
         'route': {
             'start': {'latitude': start_lat, 'longitude': start_lon},
             'end': {'latitude': end_lat, 'longitude': end_lon},
@@ -370,3 +388,6 @@ def compute_route(start_lat, start_lon, end_lat, end_lon):
             'miles_per_gallon': settings.VEHICLE_MPG,
         },
     }
+
+    cache.set(cache_key, result, timeout=3600)
+    return result
